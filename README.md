@@ -7,12 +7,13 @@ Multi-account switcher for Claude Code. Easily switch between multiple Claude ac
 
 ## About this branch (Ghostex's build)
 
-This is the `ghostex-1.0.0` branch of [maddada/claude-swap](https://github.com/maddada/claude-swap), a fork of [realiti4/claude-swap](https://github.com/realiti4/claude-swap). It is upstream's 1.0.0 release plus two changes that are open upstream:
+This is the `ghostex-1.0.0` branch of [maddada/claude-swap](https://github.com/maddada/claude-swap), a fork of [realiti4/claude-swap](https://github.com/realiti4/claude-swap). It is upstream's 1.0.0 release plus three changes from upstream pull requests:
 
 - [realiti4/claude-swap#448](https://github.com/realiti4/claude-swap/pull/448): the auth-status probe no longer leaves suspended `git.exe` processes behind on Windows.
 - [realiti4/claude-swap#563](https://github.com/realiti4/claude-swap/pull/563): `cswap run N` launches account N's session profile when the default login names N but holds no usable token, instead of a plain `claude` that stops at "Not logged in".
+- [realiti4/claude-swap#711](https://github.com/realiti4/claude-swap/pull/711): `cswap run N` launches account N's session profile when the default login names N but has expired and the slot holds a newer login (signed in again while a running `claude` held the default profile), instead of a plain `claude` that stops at "OAuth session expired".
 
-Ghostex installs this build on every OS (published as a wheel on this fork's GitHub releases, versioned `<upstream>.postN+ghostex`). Drop it once an upstream release carries both changes: point Ghostex back at PyPI and remove the `.dependencies/claude-swap` submodule.
+Ghostex installs this build on every OS (published as a wheel on this fork's GitHub releases, versioned `<upstream>.postN+ghostex`). Drop it once an upstream release carries all three changes: point Ghostex back at PyPI and remove the `.dependencies/claude-swap` submodule.
 
 ## Installation
 
