@@ -5602,3 +5602,187 @@ class TestDefaultLoginSignedOut:
             lambda: ActiveCredentials(None, True, True),
         )
         assert manager._default_login_signed_out() is False
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap lock scope
+# ---------------------------------------------------------------------------
+
+
+class TestBootstrapDoesNotHoldAccountLockAcrossSlowSteps:
+    """`switcher.lock_file` must stay free during `claude auth status` probes
+    and `_sync_sharing` (history migration)."""
+
+    @staticmethod
+    def _can_acquire_now(lock_path: Path) -> bool:
+        lock = FileLock(lock_path, timeout=0)
+        if not lock.acquire(timeout=0):
+            return False
+        lock.release()
+        return True
+
+    def test_bootstrap_releases_account_lock_before_auth_status_probe(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        lock_free_during_probe: list[bool] = []
+        real_probe = manager._session_validity
+
+        def observe_lock(session_dir: Path, email: str, org_uuid: str) -> str:
+            lock_free_during_probe.append(
+                self._can_acquire_now(seeded_switcher.lock_file)
+            )
+            return real_probe(session_dir, email, org_uuid)
+
+        monkeypatch.setattr(manager, "_session_validity", observe_lock)
+
+        manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert len(lock_free_during_probe) >= 2
+        assert all(lock_free_during_probe), (
+            "switcher.lock_file was still held while `claude auth status` ran"
+        )
+
+    def test_recheck_probe_runs_without_holding_account_lock(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+
+        probe_lock_free: list[bool] = []
+        answers = iter(["invalid", "invalid", "valid"])
+
+        def observe_lock(_self, sdir: Path, email: str, org_uuid: str) -> str:
+            probe_lock_free.append(self._can_acquire_now(seeded_switcher.lock_file))
+            return next(answers, "valid")
+
+        monkeypatch.setattr(SessionManager, "_session_validity", observe_lock)
+
+        manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert probe_lock_free == [True, True, True]
+
+    def test_sync_sharing_runs_without_holding_account_lock(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        sharing_lock_free: list[bool] = []
+        real_sync = manager._sync_sharing
+
+        def observe_sync(session_dir: Path, share: bool, share_history: bool = False):
+            sharing_lock_free.append(self._can_acquire_now(seeded_switcher.lock_file))
+            return real_sync(session_dir, share, share_history)
+
+        monkeypatch.setattr(manager, "_sync_sharing", observe_sync)
+
+        manager.setup_session(ACCOUNT_NUM, share=True)
+
+        assert sharing_lock_free == [True]
+
+    def test_failed_post_bootstrap_probe_does_not_delete_live_profile(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        calls = {"n": 0}
+
+        def start_live_during_post_probe(
+            _self, sdir: Path, email: str, org_uuid: str
+        ) -> str:
+            calls["n"] += 1
+            if calls["n"] == 3:
+                make_live(sdir)
+            return "invalid"
+
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", start_live_during_post_probe
+        )
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_dir.exists()
+
+    def test_failed_post_bootstrap_probe_does_not_delete_reseeded_profile(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        calls = {"n": 0}
+
+        def reseed_during_post_probe(
+            _self, sdir: Path, email: str, org_uuid: str
+        ) -> str:
+            calls["n"] += 1
+            if calls["n"] == 3:
+                (sdir / ".credentials.json").write_text(ROTATED_CREDS)
+            return "invalid"
+
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", reseed_during_post_probe
+        )
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_dir.exists()
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_peer_bootstrapping_while_waiting_for_lock_is_reused(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        peer_seeded = {"done": False}
+        real_lock_enter = FileLock.__enter__
+
+        def peer_wins_before_lock(self_lock):
+            result = real_lock_enter(self_lock)
+            if self_lock.lock_path == seeded_switcher.lock_file and not peer_seeded["done"]:
+                peer_seeded["done"] = True
+                session_dir.mkdir(parents=True, exist_ok=True)
+                (session_dir / ".credentials.json").write_text(CREDS)
+                (session_dir / ".claude.json").write_text(CONFIG)
+                make_live(session_dir)
+            return result
+
+        monkeypatch.setattr(FileLock, "__enter__", peer_wins_before_lock)
+
+        got, _, _ = manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert got == session_dir
+        assert (session_dir / ".credentials.json").read_text() == CREDS
