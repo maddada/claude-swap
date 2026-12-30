@@ -567,6 +567,21 @@ def _profile_seed_snapshot(
     return True, creds_bytes, read_session_identity(session_dir)
 
 
+def _profile_has_credentials(session_dir: Path) -> bool:
+    """Whether ``session_dir`` still holds credential material (or a locked
+    Keychain that may hold one).
+
+    False only when neither Keychain nor ``.credentials.json`` has credentials,
+    such as when another process invalidated the profile while an unlocked
+    ``claude auth status`` probe was running.
+    """
+    try:
+        creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+    except CredentialReadError:
+        return True
+    return bool(creds and creds.strip())
+
+
 def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bool:
     """Whether the profile is logged in as a *different* account than its slot.
 
@@ -1209,11 +1224,13 @@ class SessionManager:
         # If the profile is flagged stale and no session is running in it,
         # drop its cached credentials briefly under the lock before running
         # `claude auth status` outside the lock.
+        dropped = False
         if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
             with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
                 if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                     self.switcher._invalidate_session_credentials(account_num, email)
                     clear_session_stale(session_dir)
+                    dropped = True
 
         # Re-check validity OUTSIDE `switcher.lock_file`: another `cswap run`
         # may have bootstrapped while `consume_backup_grant` ran, and spawning
@@ -1226,12 +1243,27 @@ class SessionManager:
             before_seed = _profile_seed_snapshot(session_dir)
             recheck_valid = self._is_session_valid(session_dir, email, org_uuid)
             with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+                try:
+                    slot_matches = (
+                        self.switcher.resolve_account(account_num)
+                        == (account_num, email, org_uuid)
+                    )
+                except AccountNotFoundError:
+                    slot_matches = False
+                if not slot_matches:
+                    raise SessionError(
+                        f"The account this launch settled on ({email}) is not "
+                        f"what slot {account_num} names now. The accounts "
+                        "changed while the launch was being prepared. Nothing "
+                        "was launched — run the command again."
+                    )
                 # Re-evaluate the marker under the lock in case it landed while
                 # the unlocked probe ran.
                 newly_dropped = False
                 if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                     self.switcher._invalidate_session_credentials(account_num, email)
                     clear_session_stale(session_dir)
+                    dropped = True
                     newly_dropped = True
                 after_seed = _profile_seed_snapshot(session_dir)
                 profile_removed = not session_dir.is_dir()
@@ -1239,6 +1271,7 @@ class SessionManager:
                     recheck_valid
                     and not newly_dropped
                     and not profile_removed
+                    and _profile_has_credentials(session_dir)
                     and not session_identity_drifted(session_dir, email, org_uuid)
                 ):
                     # Valid, but possibly not on the generation WE just paid for.
@@ -1261,8 +1294,11 @@ class SessionManager:
                     # guard most and had it least. Deferring costs the peer a
                     # generation it can still refresh from; rewriting costs it the
                     # session.
-                    if not self._profile_matches_backup(
-                        session_dir, account_num, email
+                    if (
+                        dropped
+                        or not self._profile_matches_backup(
+                            session_dir, account_num, email
+                        )
                     ) and profile_is_quiescent(session_dir):
                         self._bootstrap(session_dir, account_num, email, org_uuid)
                     reused = True
@@ -1278,6 +1314,16 @@ class SessionManager:
                     # lock and re-probe once so we reuse it cleanly.
                     continue
 
+                if not profile_is_quiescent(session_dir) and (
+                    session_identity_drifted(session_dir, email, org_uuid)
+                    or _profile_has_credentials(session_dir)
+                ):
+                    raise SessionError(
+                        f"Account-{account_num} ({email}): a Claude session is "
+                        "running in its session profile and its login could not "
+                        "be confirmed, so nothing in the profile was changed. "
+                        "Retry, or close that instance first if this repeats."
+                    )
                 self._bootstrap(session_dir, account_num, email, org_uuid)
                 try:
                     seeded_creds = (session_dir / ".credentials.json").read_text(

@@ -5817,3 +5817,37 @@ class TestBootstrapDoesNotHoldAccountLockAcrossSlowSteps:
 
         assert got == session_dir
         assert (session_dir / ".credentials.json").read_text() == CREDS
+
+    def test_profile_invalidated_during_unlocked_recheck_is_reseeded(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(snap, None),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+
+        calls = {"n": 0}
+
+        def invalidate_during_recheck(_self, sdir: Path, email: str, org_uuid: str) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "invalid"
+            if calls["n"] == 2:
+                (sdir / ".credentials.json").unlink()
+                return "valid"
+            return "valid"
+
+        monkeypatch.setattr(SessionManager, "_session_validity", invalidate_during_recheck)
+
+        got, _, _ = manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert got == session_dir
+        assert (session_dir / ".credentials.json").exists()
+        assert (session_dir / ".credentials.json").read_text() == CREDS
