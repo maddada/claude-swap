@@ -1482,7 +1482,7 @@ class TestBootstrap:
                 returncode=0, stdout=json.dumps(status), stderr=""
             )
 
-        monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(session_mod, "run_and_reap", fake_run)
 
         def profile():
             return (
@@ -1527,7 +1527,7 @@ class TestBootstrap:
             session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
         )
         monkeypatch.setattr(
-            session_mod.subprocess, "run",
+            session_mod, "run_and_reap",
             lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""),
         )
 
@@ -1566,7 +1566,7 @@ class TestBootstrap:
                 "unreadable-file": CREDS, "not-json-file": "{", "empty-file": "",
             }[held].encode()
             creds.write_bytes(planted)
-            status = session_mod.subprocess.run
+            status = session_mod.run_and_reap
 
             def fails_on_the_planted_file(cmd, env=None, **kwargs):
                 if creds.read_bytes() == planted:
@@ -1574,7 +1574,7 @@ class TestBootstrap:
                 return status(cmd, env=env, **kwargs)
 
             monkeypatch.setattr(
-                session_mod.subprocess, "run", fails_on_the_planted_file
+                session_mod, "run_and_reap", fails_on_the_planted_file
             )
         else:
             login = {"accessToken": "", "refreshToken": "", "expiresAt": 1}
